@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Argus Edge | Triage Command</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&family=JetBrains+Mono:wght@400;700&display=swap"
+        rel="stylesheet">
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                        mono: ['JetBrains Mono', 'monospace'],
+                    },
+                    colors: {
+                        dark: '#0B0F19',
+                        panel: 'rgba(17, 24, 39, 0.7)',
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        /* Custom glow effects and scrollbar */
+        body {
+            background-color: #0B0F19;
+        }
+
+        .glass-panel {
+            background: rgba(17, 24, 39, 0.6);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+        }
+
+        .glow-red {
+            text-shadow: 0 0 15px rgba(239, 68, 68, 0.6);
+        }
+
+        .glow-green {
+            text-shadow: 0 0 15px rgba(16, 185, 129, 0.6);
+        }
+
+        .bg-grid {
+            background-size: 40px 40px;
+            background-image: linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+        }
+    </style>
+</head>
+
+<body class="text-slate-300 font-sans antialiased min-h-screen relative selection:bg-cyan-500 selection:text-white">
+
+    <div class="fixed inset-0 z-0 bg-grid pointer-events-none"></div>
+    <div class="fixed top-[-10%] left-[-10%] w-96 h-96 bg-red-600/10 rounded-full blur-[120px] pointer-events-none">
+    </div>
+    <div
+        class="fixed bottom-[-10%] right-[-10%] w-96 h-96 bg-cyan-600/10 rounded-full blur-[120px] pointer-events-none">
+    </div>
+
+    <div class="relative z-10 max-w-6xl mx-auto p-8 pt-12">
+
+        <header class="flex justify-between items-end mb-10 border-b border-white/10 pb-6">
+            <div>
+                <div class="flex items-center space-x-3 mb-1">
+                    <div class="w-3 h-3 bg-cyan-500 rounded-sm"></div>
+                    <h1 class="text-4xl font-bold tracking-tight text-white">ARGUS <span
+                            class="text-transparent bg-clip-text bg-gradient-to-r from-red-500 to-orange-500">EDGE</span>
+                        <span
+                            class="ml-2 px-2 py-0.5 text-xs bg-red-500/20 border border-red-500/50 text-red-500 rounded uppercase tracking-tighter vertical-align-middle">V2</span>
+                    </h1>
+                </div>
+                <p class="text-slate-400 text-sm tracking-widest uppercase ml-6">Hardware-Accelerated Digital Triage</p>
+            </div>
+            <div class="text-right flex items-center space-x-2">
+                <span class="relative flex h-3 w-3">
+                    <span id="livePing"
+                        class="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
+                    <span class="relative inline-flex rounded-full h-3 w-3 bg-green-500"></span>
+                </span>
+                <span class="text-xs font-mono text-slate-400 uppercase tracking-widest">eBPF Sensor Active</span>
+            </div>
+        </header>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+            <div class="glass-panel p-6 rounded-2xl relative overflow-hidden group">
+                <div class="absolute top-0 left-0 w-1 h-full bg-slate-600 transition-colors" id="statusBorder"></div>
+                <h3 class="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-3 flex items-center">
+                    <svg class="w-4 h-4 mr-2 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                    </svg>
+                    System State
+                </h3>
+                <div id="statusBadge"
+                    class="text-3xl font-bold text-emerald-400 glow-green tracking-tight transition-all">NORMAL MODE
+                </div>
+                <p id="statusDesc" class="text-xs text-slate-500 mt-2 font-mono">Monitoring infrastructure state...</p>
+            </div>
+
+            <div class="glass-panel p-6 rounded-2xl relative overflow-hidden">
+                <div class="absolute top-0 left-0 w-1 h-full bg-cyan-500"></div>
+                <h3 class="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-3 flex items-center">
+                    <svg class="w-4 h-4 mr-2 text-cyan-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z">
+                        </path>
+                    </svg>
+                    VIP Rescue (Passed)
+                </h3>
+                <div class="flex items-baseline space-x-2">
+                    <div id="passedCount" class="text-4xl font-mono font-bold text-white tracking-tight">0</div>
+                    <span class="text-xs text-cyan-500 font-mono">pkts</span>
+                </div>
+            </div>
+
+            <div class="glass-panel p-6 rounded-2xl relative overflow-hidden">
+                <div class="absolute top-0 left-0 w-1 h-full bg-red-500"></div>
+                <h3 class="text-xs text-slate-400 uppercase tracking-widest font-semibold mb-3 flex items-center">
+                    <svg class="w-4 h-4 mr-2 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636">
+                        </path>
+                    </svg>
+                    Noise (XDP Dropped)
+                </h3>
+                <div class="flex items-baseline space-x-2">
+                    <div id="droppedCount" class="text-4xl font-mono font-bold text-white tracking-tight">0</div>
+                    <span class="text-xs text-red-500 font-mono">pkts</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-6 mb-10">
+            <button onclick="triggerTriage(true)"
+                class="group relative flex-1 bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 text-white font-bold py-5 px-8 rounded-xl shadow-[0_0_30px_rgba(225,29,72,0.3)] hover:shadow-[0_0_40px_rgba(225,29,72,0.5)] transition-all duration-300 overflow-hidden text-lg tracking-wide border border-red-400/30">
+                <div
+                    class="absolute inset-0 w-full h-full bg-gradient-to-r from-transparent via-white/20 to-transparent -translate-x-full group-hover:animate-[shimmer_1.5s_infinite]">
+                </div>
+                <span class="flex items-center justify-center">
+                    <svg class="w-6 h-6 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z">
+                        </path>
+                    </svg>
+                    INITIATE EMERGENCY TRIAGE
+                </span>
+            </button>
+
+            <button onclick="triggerTriage(false)"
+                class="flex-1 bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white font-bold py-5 px-8 rounded-xl transition-all duration-300 text-lg tracking-wide border border-slate-600 hover:border-emerald-500/50 hover:shadow-[0_0_20px_rgba(16,185,129,0.2)]">
+                <span class="flex items-center justify-center">
+                    <svg class="w-6 h-6 mr-3 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+                    </svg>
+                    RESTORE NORMAL MODE
+                </span>
+            </button>
+        </div>
+
+        <div class="glass-panel p-6 rounded-2xl">
+            <div class="flex justify-between items-center mb-6">
+                <h3 class="text-sm text-slate-400 uppercase tracking-widest font-semibold">Live Traffic Telemetry (NIC
+                    Level)</h3>
+                <div class="flex items-center space-x-2">
+                    <span class="w-2 h-2 rounded-full bg-cyan-500"></span><span
+                        class="text-xs text-slate-500 font-mono mr-3">VIP Data</span>
+                    <span class="w-2 h-2 rounded-full bg-red-500"></span><span
+                        class="text-xs text-slate-500 font-mono">XDP Drops</span>
+                </div>
+            </div>
+            <div class="relative h-[300px] w-full">
+                <canvas id="trafficChart"></canvas>
+            </div>
+        </div>
+
+    </div>
+
+    <style>
+        @keyframes shimmer {
+            100% {
+                transform: translateX(100%);
+            }
+        }
+    </style>
+
+    <script>
+        // High-Volume Number Formatter (e.g. 1.2M, 450K)
+        function formatNumber(n) {
+            if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
+            if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+            if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+            return n.toString();
+        }
+
+        // Setup Chart.js with modern gradients
+        const ctx = document.getElementById('trafficChart').getContext('2d');
+
+        // Create Gradients
+        const dropGradient = ctx.createLinearGradient(0, 0, 0, 300);
+        dropGradient.addColorStop(0, 'rgba(239, 68, 68, 0.4)');
+        dropGradient.addColorStop(1, 'rgba(239, 68, 68, 0.0)');
+
+        const passGradient = ctx.createLinearGradient(0, 0, 0, 300);
+        passGradient.addColorStop(0, 'rgba(6, 182, 212, 0.4)');
+        passGradient.addColorStop(1, 'rgba(6, 182, 212, 0.0)');
+
+        Chart.defaults.font.family = "'JetBrains Mono', monospace";
+        Chart.defaults.color = '#64748b';
+
+        const chart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: [
+                    {
+                        label: 'Dropped (Noise)',
+                        borderColor: '#ef4444',
+                        backgroundColor: dropGradient,
+                        borderWidth: 2,
+                        pointRadius: 0,
+                        pointHitRadius: 10,
+                        data: [],
+                        fill: true,
+                        tension: 0.4
+                    },
+                    {
+                        label: 'Passed (VIP)',
+                        borderColor: '#06b6d4',
+                        backgroundColor: passGradient,
+                        borderWidth: 2,
+                        pointRadius: 0,
+                        pointHitRadius: 10,
+                        data: [],
+                        fill: true,
+                        tension: 0.4
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                animation: { duration: 400, easing: 'linear' },
+                interaction: { mode: 'index', intersect: false },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        grid: { color: 'rgba(255, 255, 255, 0.05)', drawBorder: false },
+                        ticks: {
+                            maxTicksLimit: 6,
+                            callback: function (value) { return formatNumber(value); }
+                        }
+                    },
+                    x: {
+                        grid: { display: false, drawBorder: false },
+                        ticks: { maxTicksLimit: 8, maxRotation: 0 }
+                    }
+                },
+                plugins: {
+                    legend: { display: false },
+                    tooltip: {
+                        backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                        titleColor: '#fff',
+                        bodyColor: '#cbd5e1',
+                        borderColor: 'rgba(255,255,255,0.1)',
+                        borderWidth: 1,
+                        padding: 10,
+                        displayColors: true,
+                        usePointStyle: true,
+                    }
+                }
+            }
+        });
+
+        let currentPassed = 0;
+        let currentDropped = 0;
+
+        function animateValue(id, start, end, duration) {
+            if (start === end) {
+                document.getElementById(id).innerText = formatNumber(end);
+                return;
+            }
+            const obj = document.getElementById(id);
+            let startTimestamp = null;
+            const step = (timestamp) => {
+                if (!startTimestamp) startTimestamp = timestamp;
+                const progress = Math.min((timestamp - startTimestamp) / duration, 1);
+                const currentVal = Math.floor(progress * (end - start) + start);
+                obj.innerText = formatNumber(currentVal);
+                if (progress < 1) {
+                    window.requestAnimationFrame(step);
+                }
+            };
+            window.requestAnimationFrame(step);
+        }
+
+        async function triggerTriage(enable) {
+            const endpoint = enable ? '/api/triage/enable' : '/api/triage/disable';
+            try {
+                await fetch(endpoint, { method: 'POST' });
+            } catch (e) { console.error("API Error: ", e); }
+        }
+
+        function initializeTelemetryStream() {
+            const evtSource = new EventSource('/api/stats/stream', { withCredentials: true });
+
+            evtSource.onmessage = function (event) {
+                const data = JSON.parse(event.data);
+
+                // Smoothly animate KPI Numbers
+                animateValue('passedCount', currentPassed, data.passed, 400);
+                animateValue('droppedCount', currentDropped, data.dropped, 400);
+
+                currentPassed = data.passed;
+                currentDropped = data.dropped;
+
+                // Update UI State based on Mode
+                const statusBadge = document.getElementById('statusBadge');
+                const statusBorder = document.getElementById('statusBorder');
+                const statusDesc = document.getElementById('statusDesc');
+                const pingDot = document.getElementById('livePing');
+
+                if (data.mode === 1) {
+                    statusBadge.innerText = 'EMERGENCY TRIAGE';
+                    statusBadge.className = 'text-3xl font-bold text-red-500 glow-red tracking-tight transition-all';
+                    statusBorder.className = 'absolute top-0 left-0 w-1 h-full bg-red-500 animate-pulse';
+                    statusDesc.innerText = "Network locked. Dropping unverified traffic.";
+                    statusDesc.className = "text-xs text-red-400 mt-2 font-mono animate-pulse";
+                    pingDot.className = "animate-ping absolute inline-flex h-full w-full rounded-full bg-red-500 opacity-75";
+                    pingDot.nextElementSibling.className = "relative inline-flex rounded-full h-3 w-3 bg-red-600";
+                } else {
+                    statusBadge.innerText = 'NORMAL MODE';
+                    statusBadge.className = 'text-3xl font-bold text-emerald-400 glow-green tracking-tight transition-all';
+                    statusBorder.className = 'absolute top-0 left-0 w-1 h-full bg-emerald-500 transition-colors';
+                    statusDesc.innerText = "Monitoring infrastructure state...";
+                    statusDesc.className = "text-xs text-slate-500 mt-2 font-mono";
+                    pingDot.className = "animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75";
+                    pingDot.nextElementSibling.className = "relative inline-flex rounded-full h-3 w-3 bg-emerald-500";
+                }
+
+                // Update Chart
+                const now = new Date();
+                const timeStr = now.getHours().toString().padStart(2, '0') + ':' +
+                    now.getMinutes().toString().padStart(2, '0') + ':' +
+                    now.getSeconds().toString().padStart(2, '0');
+
+                if (chart.data.labels.length > 30) {
+                    chart.data.labels.shift();
+                    chart.data.datasets[0].data.shift();
+                    chart.data.datasets[1].data.shift();
+                }
+
+                chart.data.labels.push(timeStr);
+                chart.data.datasets[0].data.push(data.dropped);
+                chart.data.datasets[1].data.push(data.passed);
+                chart.update();
+            };
+
+            evtSource.onerror = function (err) {
+                console.error("SSE connection lost, retrying...");
+            };
+        }
+        // Setup Authentication Flow
+        async function authenticate() {
+            let token = localStorage.getItem('argus_token');
+            if (!token) {
+                token = prompt("Argus Edge Secured (V2)\nEnter API Token:", "argus-auth-token-123");
+                if (!token) return; // User cancelled
+                localStorage.setItem('argus_token', token);
+            }
+
+            try {
+                const res = await fetch('/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token: token })
+                });
+
+                if (res.ok) {
+                    // Kick off the SSE stream if authenticated successfully
+                    initializeTelemetryStream();
+                } else {
+                    alert("Authentication Failed! Incorrect Token.\nPlease reload the page to try again.");
+                    localStorage.removeItem('argus_token');
+                }
+            } catch (e) {
+                console.error("Login Error: Is the Go API running? Retrying in 3s...", e);
+                setTimeout(authenticate, 3000);
+            }
+        }
+
+        // Start auth flow on load
+        authenticate();
+    </script>
+</body>
+
+</html>
