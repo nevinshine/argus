@@ -1,6 +1,6 @@
-# Argus Edge V2: The Flow-Aware Scheduler
+# Argus Edge: The Flow-Aware Scheduler
 
-Argus V2 is a high-performance, hardware-accelerated digital triage platform. It leverages eBPF and XDP (Express Data Path) to perform real-time traffic scheduling and noise reduction at the NIC level.
+Argus is a high-performance, hardware-accelerated digital triage platform. It leverages eBPF and XDP (Express Data Path) to perform real-time traffic scheduling and noise reduction at the NIC level.
 
 ## 0. Unified Architecture Overview
 
