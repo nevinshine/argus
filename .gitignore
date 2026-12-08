@@ -1,0 +1,5 @@
+# Local TLS credentials — never commit these
+/server.crt
+/server.key
+/src/user/server.crt
+/src/user/server.key
