@@ -1,74 +1,599 @@
-# Argus Edge: The Flow-Aware Scheduler
+# Argus Edge
 
-Argus is a high-performance, hardware-accelerated digital triage platform. It leverages eBPF and XDP (Express Data Path) to perform real-time traffic scheduling and noise reduction at the NIC level.
+### Flow-Aware XDP Traffic Triage Scheduler
 
-## 0. Unified Architecture Overview
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-C%20%2F%20Go-blue?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Dataplane-eBPF%20%2F%20XDP-orange?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Control%20Plane-Go-00ADD8?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Status-Experimental-yellow?style=for-the-badge" />
+</p>
 
-The system consists of two major planes:
-1.  **Data Plane (Kernel Space):** Written in C (`hyperion_v2.c`), this code runs inside the Linux kernel. It processes every incoming packet in microseconds and makes drop/pass decisions based on QoS tiers and token buckets.
-2.  **Control Plane (User Space):** Written in Go (`main_v2.go`), this is the brain of the system. It manages whitelists, configures QoS policies via REST API, and runs an adaptive feedback loop to adjust kernel-level parameters based on system load.
+Argus Edge is an experimental network traffic triage system built around eBPF and XDP.
 
----
+It explores how incoming traffic can be classified and prioritized during emergency or congestion scenarios, using a kernel-side packet-processing path and a userspace control plane.
 
-## 1. Data Plane Deep-Dive (`hyperion_v2.c`)
+The project investigates:
 
-### A. Data Structures & QoS Tiers
-The kernel uses four priority tiers to categorize traffic:
-- **Tier 0 (Control):** Critical system traffic (SSH, API). Bypasses all shaping.
-- **Tier 1 (Rescue):** Mission-critical application traffic. High bandwidth, low drop probability.
-- **Tier 2 (Infra):** Standard infrastructure services.
-- **Tier 3 (Civilian):** Default background traffic. Most aggressive dropping during congestion.
+- Priority-based traffic classification.
+- Configurable source identity bindings.
+- Exact-flow, destination-port, and destination-subnet policies.
+- Per-CPU flow accounting.
+- Token-bucket rate control.
+- Probabilistic packet shedding.
+- Userspace policy management and telemetry.
 
-### B. eBPF Maps (The Shared Memory)
-- `binding_map`: Stores IP-to-MAC/Interface bindings. Used for **Anti-Spoofing**. If someone tries to use a whitelisted IP with a fake MAC address, the packet is instantly dropped.
-- `service_exact_map`: Exact 5-tuple matching (IPs + Ports + Protocol) for specific service overrides.
-- `port_policy_map`: Port-based tiering (e.g., Port 443 → Tier 1).
-- `subnet_policy_map`: **LPM Trie** (Longest Prefix Match) for subnet-based policies (e.g., 10.0.0.0/24 → Tier 2).
-- `flow_state_map`: Tracks bytes per second for every unique connection to ensure flow-level fairness.
-- `token_bucket_map`: The core shaper. Stores token counts and refill rates for each tier.
-- `system_load_map`: Written by the Control Plane to tell the kernel how "busy" the CPU/NIC is.
+The central research idea is to move packet classification and selected traffic decisions into the XDP execution path while retaining a userspace interface for configuration and observation.
 
-### C. Processing Phases
-1.  **Parsing:** Extracts Ethernet, IP, and Transport (TCP/UDP) headers.
-2.  **Identity Verification:** Look up the source IP. If whitelisted, verify the MAC and Incoming Interface match the hardware binding.
-3.  **Classification:** Traverses policy maps (Exact → Port → Subnet) to assign a QoS Tier.
-4.  **Flow Tracking:** Updates the flow-level byte counter. If a single flow exceeds its tier's window limit, it is temporarily demoted.
-5.  **Token Bucket (Shaping):**
-    - **Refill:** Calculates time since last packet. Adds new "tokens" based on the configured bytes-per-second rate.
-    - **Drain:** Subtracts packet bytes from the bucket.
-    - **Adaptive Shedding (RED):** If the bucket is empty, it uses **Random Early Detection**. Higher-load results in a higher probability of dropping packets, with low-tier traffic (Civilian) being shed first to protect high-tier traffic (Rescue).
+**Argus is a research prototype, not a production traffic-management system.** It does not currently establish hardware-offloaded NIC processing, globally coordinated QoS guarantees, or production-grade congestion control.
 
 ---
 
-## 2. Control Plane Deep-Dive (`main_v2.go`)
+## 1. Architecture
 
-### A. Initialization
-- **XDP Attachment:** Loads the eBPF bytecode and attaches it to the specified network interface (e.g., `wlp1s0`).
-- **Map Initialization:** Populates the `token_bucket_map` with default settings (Tier 0: 100MB/s, Tier 3: 1MB/s).
+Argus uses two primary execution planes.
 
-### B. Adaptive Load Feedback Loop
-A dedicated Go-routine polls system statistics every 10ms. It calculates the current "Drop/Pass" ratio and writes this **Load Factor** into the kernel's `system_load_map`. This allows the kernel to "know" when the system is under heavy attack without needing to do expensive context switches.
+### Data plane — C and eBPF/XDP
 
-### C. REST API Endpoints
-- `POST /api/triage/enable`: Flips the emergency switch to activate the scheduler.
-- `POST /api/binding`: Registers a new hardware-verified VIP.
-- `POST /api/policy/port`: Changes the priority of specific service ports.
-- `GET /api/stats/stream`: An SSE (Server-Sent Events) stream that provides real-time telemetry to the dashboard.
+The data plane is implemented in C and attached to a selected network interface through XDP.
+
+Its responsibilities include:
+
+- Parsing Ethernet and IPv4 packets.
+- Checking configured source identity bindings.
+- Classifying traffic using eBPF policy maps.
+- Maintaining per-CPU flow counters.
+- Applying per-CPU token-bucket accounting.
+- Passing or dropping packets.
+
+The V2 implementation is located in:
+
+```text
+src/kern/hyperion_v2.c
+```
+
+### Control plane — Go
+
+The userspace control plane is implemented in Go using the Cilium eBPF library.
+
+Its responsibilities include:
+
+- Loading and attaching the XDP program.
+- Initializing eBPF maps.
+- Updating identity and QoS policies.
+- Configuring token-bucket parameters.
+- Sampling packet counters.
+- Updating the userspace-derived drop-ratio estimate.
+- Serving the REST API and telemetry stream.
+
+The V2 implementation is located in:
+
+```text
+src/user/main_v2.go
+```
+
+### Architecture overview
+
+```mermaid
+flowchart TD
+    subgraph User["Userspace Control Plane"]
+        API["Go Control Plane"]
+        REST["REST API"]
+        UI["Web Dashboard"]
+        FEEDBACK["10 ms Feedback Loop"]
+        API --> REST
+        API --> UI
+        API --> FEEDBACK
+    end
+
+    subgraph Kernel["Kernel Data Plane"]
+        LOAD["XDP Program Loader"]
+        MAPS["eBPF Maps"]
+        XDP["XDP Packet Classifier"]
+        CLASS["Identity and QoS Classification"]
+        FLOW["Per-CPU Flow Accounting"]
+        BUCKET["Per-CPU Token Buckets"]
+        VERDICT{"Packet Verdict"}
+        LOAD --> XDP
+        XDP --> CLASS
+        CLASS --> FLOW
+        FLOW --> BUCKET
+        BUCKET --> VERDICT
+    end
+
+    NIC["Incoming Network Traffic"] --> XDP
+    REST --> MAPS
+    FEEDBACK --> MAPS
+    MAPS --> CLASS
+    MAPS --> BUCKET
+    VERDICT --> PASS["XDP_PASS"]
+    VERDICT --> DROP["XDP_DROP"]
+    VERDICT --> MAPS
+    MAPS --> FEEDBACK
+    API --> UI
+```
+
+The diagram describes the V2 design. It does not imply that every component is independently hardware-offloaded or that the system has been validated as a complete production dataplane.
 
 ---
 
-## 3. UI & Telemetry (`index.html`)
+## 2. Traffic Priority Model
 
-The dashboard provides a real-time visual representation of the kernel's internal state.
-- **Blue Graph (VIP):** Shows traffic that matched a whitelist or high-priority tier and was successfully processed.
-- **Red Graph (Noise):** Shows packets that were dropped by the XDP program.
-- **V2 Header:** Confirms that the Flow-Aware Scheduler logic is active.
+The V2 scheduler uses four traffic priority tiers.
+
+| Tier | Name | Intended traffic | Behaviour |
+|---|---|---|---|
+| 0 | Control | Critical control-plane traffic | Bypasses flow shaping |
+| 1 | Rescue | Mission-critical applications | Highest priority after control |
+| 2 | Infrastructure | Standard infrastructure services | Intermediate priority |
+| 3 | Civilian | Default or background traffic | Most aggressive shedding policy |
+
+Traffic defaults to Tier 3 unless a configured identity binding or policy assigns another tier.
+
+Tier assignments can be supplied through three policy mechanisms:
+
+1. Exact service-flow matching.
+2. Destination-port matching.
+3. Destination-subnet matching.
+
+The order of policy lookup in the current implementation is:
+
+```text
+Exact 5-tuple
+    ↓
+Destination port
+    ↓
+Destination subnet
+    ↓
+Existing/default tier
+```
+
+An exact-flow, port, or subnet policy can override the base tier assigned by an identity binding.
+
+Tier 0 traffic is passed before flow accounting and token-bucket processing.
 
 ---
 
-## 4. Operational Commands
+## 3. eBPF Data Structures
 
-- **Start V1:** `sudo argus start [iface]`
-- **Start V2:** `sudo argus v2 [iface]`
-- **Benchmark:** `sudo argus bench flood` (Useful for testing the Red/Drop graph).
-- **Setup Alias:** `sudo ./setup_alias.sh` (Enables the global `argus` command).
+The V2 dataplane uses eBPF maps to share policy and accounting state between the XDP program and Go control plane.
+
+| Map | Type | Purpose |
+|---|---|---|
+| `binding_map` | HASH | IPv4 source address to expected MAC, interface index, and base tier |
+| `service_exact_map` | HASH | Exact 5-tuple to priority tier |
+| `port_policy_map` | HASH | Destination port to priority tier |
+| `subnet_policy_map` | LPM_TRIE | Destination IPv4 subnet to priority tier |
+| `flow_state_map` | LRU_PERCPU_HASH | Per-CPU flow byte accounting |
+| `token_bucket_map` | PERCPU_ARRAY | Independent token-bucket state for each tier and CPU |
+| `system_load_map` | ARRAY | Userspace-derived drop-ratio estimate |
+| `triage_mode` | ARRAY | Emergency-mode enable/disable state |
+| `triage_stats` | PERCPU_ARRAY | Passed and dropped packet counters |
+
+### 3.1 Identity bindings
+
+`binding_map` stores configured source identity information.
+
+Each entry associates an IPv4 source address with:
+
+- Expected source MAC address.
+- Expected ingress interface index.
+- Base QoS tier.
+
+When a packet's source IP matches an entry, the XDP program compares its Ethernet source MAC and ingress interface index against the configured binding.
+
+A mismatch results in `XDP_DROP`.
+
+This is a configured ingress identity check. It is not cryptographic hardware authentication, and unregistered source addresses are not automatically rejected by this mechanism.
+
+### 3.2 Service and network policies
+
+Three maps support hierarchical classification.
+
+**Exact flow policy**
+
+`service_exact_map` uses a 5-tuple containing:
+
+- Source IPv4 address.
+- Destination IPv4 address.
+- Source port.
+- Destination port.
+- IP protocol.
+
+It supports explicit priority overrides for individual flows.
+
+**Destination-port policy**
+
+`port_policy_map` assigns a tier based on the destination port.
+
+**Destination-subnet policy**
+
+`subnet_policy_map` uses an IPv4 LPM trie to select a tier based on the destination subnet.
+
+These policy maps are maintained by the Go control plane.
+
+---
+
+## 4. Flow-Aware Accounting
+
+The V2 dataplane maintains a one-second accounting window for individual flows.
+
+The flow key is the network 5-tuple.
+
+The `flow_state_map` is implemented as an `LRU_PERCPU_HASH`, meaning each CPU maintains its own flow-accounting value.
+
+The current implementation uses the following byte thresholds:
+
+| Tier | Per-flow threshold per accounting window |
+|---|---:|
+| Tier 1 — Rescue | 20 MB |
+| Tier 2 — Infrastructure | 5 MB |
+| Tier 3 — Civilian | 1 MB |
+
+When an existing flow exceeds its current tier's threshold, its effective tier is increased by one for the current packet, subject to the normal policy classification on subsequent packets.
+
+This is a local demotion decision, not a persistent policy update.
+
+**Accounting limitation:** because the flow map is per-CPU, traffic processed on different CPUs does not share one global flow counter. The implementation therefore does not provide strict machine-wide per-flow fairness or a globally coordinated one-second byte limit.
+
+---
+
+## 5. Token-Bucket Shaping and Adaptive Shedding
+
+The token-bucket mechanism is implemented through `token_bucket_map`, a per-CPU array containing four tier entries.
+
+Each bucket tracks:
+
+- Current token count.
+- Last update timestamp.
+- Refill rate in bytes per second.
+- Maximum bucket capacity.
+
+For each eligible packet, the XDP program:
+
+1. Reads the current bucket state.
+2. Calculates elapsed time since the previous update.
+3. Clamps the refill interval to 100 ms.
+4. Adds tokens according to the configured refill rate.
+5. Caps the token count at bucket capacity.
+6. Subtracts the current packet length.
+7. Applies a shedding decision if the token count becomes negative.
+
+### Default V2 bucket configuration
+
+The Go control plane initializes the buckets with the following values:
+
+| Tier | Refill rate | Capacity |
+|---|---:|---:|
+| 0 — Control | 100 MB/s | 100 MB |
+| 1 — Rescue | 50 MB/s | 50 MB |
+| 2 — Infrastructure | 10 MB/s | 10 MB |
+| 3 — Civilian | 1 MB/s | 1 MB |
+
+These are the initial values configured by the application. Tier 0 bypasses shaping in the current XDP packet path.
+
+### RED-style probabilistic shedding
+
+When a bucket becomes negative, the XDP program calculates a drop probability using the userspace-provided load factor.
+
+The current implementation uses:
+
+| Tier | Drop probability when bucket is depleted |
+|---|---|
+| Tier 1 — Rescue | `load_factor / 2` |
+| Tier 2 — Infrastructure | `load_factor` |
+| Tier 3 — Civilian | `95 + (load_factor / 20)` |
+
+The load factor ranges from 0 to 100.
+
+This is a RED-style probabilistic shedding heuristic. It is not a complete implementation of the traditional Random Early Detection queue-management algorithm.
+
+The intended policy is to shed lower-priority traffic more aggressively when the token budget is exhausted.
+
+### Per-CPU budget limitation
+
+The token-bucket map is a `BPF_MAP_TYPE_PERCPU_ARRAY`.
+
+The control plane initializes each CPU's bucket with the same configuration, but each CPU maintains its own token state.
+
+Consequently, the configured refill rate and capacity are not one shared global machine-wide budget. Aggregate behaviour depends on the number of CPUs and the distribution of packets across them.
+
+---
+
+## 6. Adaptive Feedback Loop
+
+The Go control plane runs a feedback goroutine with a nominal 10 ms polling interval.
+
+It reads the per-CPU passed and dropped packet counters and calculates the change since its previous sample.
+
+The load factor is estimated as:
+
+\[
+L =
+\frac{\Delta D}{\Delta D+\Delta P}
+\times 100
+\]
+
+Where:
+
+- \(\Delta D\) is the number of additional dropped packets.
+- \(\Delta P\) is the number of additional passed packets.
+- \(L\) is the estimated drop ratio from 0 to 100.
+
+The result is written to `system_load_map`.
+
+The XDP program uses this value when calculating probabilistic shedding behaviour.
+
+**Important distinction:** this value is derived from the observed drop/pass ratio. It is not a direct measurement of CPU utilisation, NIC queue occupancy, hardware congestion, or physical network load.
+
+It should therefore be interpreted as a packet-drop feedback signal rather than a general system-load measurement.
+
+---
+
+## 7. Packet Processing Pipeline
+
+The V2 XDP program follows this simplified sequence:
+
+1. **Ethernet parsing:** Validate the Ethernet header.
+2. **Protocol handling:** Pass ARP traffic.
+3. **Triage-mode check:** Pass packets while emergency mode is disabled.
+4. **IPv4 handling:** Process IPv4 traffic during triage. Non-IPv4 EtherTypes are dropped, apart from the earlier ARP exception.
+5. **Transport parsing:** Extract TCP or UDP ports where the headers are available.
+6. **DHCP exception:** Pass UDP traffic using DHCP source or destination ports 67 and 68.
+7. **Identity check:** Verify configured source IP, MAC, and ingress-interface bindings.
+8. **QoS classification:** Apply exact-flow, destination-port, and subnet policies.
+9. **Flow accounting:** Update the per-CPU one-second byte counter.
+10. **Token-bucket processing:** Refill and drain the bucket for the effective tier.
+11. **Shedding decision:** Pass or drop the packet.
+
+The final verdict is either:
+
+- `XDP_PASS`: allow the packet to continue through the normal network stack.
+- `XDP_DROP`: discard the packet at the XDP hook.
+
+The implementation uses the normal XDP execution path. It does not demonstrate SmartNIC, ASIC, or dedicated hardware-offload execution.
+
+---
+
+## 8. Go Control Plane and API
+
+The Go controller loads the generated eBPF object and attaches the V2 program to the selected interface.
+
+It also initializes the token buckets, starts the feedback goroutine, and exposes HTTP handlers over TLS.
+
+The server listens on:
+
+```text
+https://localhost:8443
+```
+
+### Available API handlers
+
+| Endpoint | Purpose |
+|---|---|
+| `/api/triage/enable` | Enable emergency triage mode |
+| `/api/triage/disable` | Restore normal mode |
+| `/api/binding` | Register a source identity binding |
+| `/api/policy/port` | Configure destination-port priority |
+| `/api/policy/subnet` | Configure destination-subnet priority |
+| `/api/policy/bucket` | Configure a tier's token-bucket rate and capacity |
+| `/api/login` | Authenticate and issue a session cookie |
+| `/api/stats/stream` | Stream passed/dropped counters and triage state through SSE |
+
+The policy handlers update the corresponding eBPF maps directly through the Go control plane.
+
+The telemetry endpoint uses Server-Sent Events to expose periodically sampled packet counters to the dashboard.
+
+### Authentication and deployment limitations
+
+The current source contains a fallback development token when `ARGUS_API_TOKEN` is not supplied.
+
+The server also uses permissive CORS configuration.
+
+These are development-stage choices, not production security controls. The fallback token should be removed, authentication should require an explicitly configured secret, and the API should not be exposed to untrusted networks without additional security hardening.
+
+---
+
+## 9. Dashboard and Telemetry
+
+The web interface is located at:
+
+```text
+ui/index.html
+```
+
+It provides a visual interface for observing the scheduler's state and packet statistics.
+
+The Go server exposes the `/api/stats/stream` endpoint, which sends the passed count, dropped count, and triage-mode state to the dashboard through an SSE stream.
+
+The dashboard is an observability interface for the controller's exported counters. It does not independently verify packet classification or establish that all traffic has been accounted for.
+
+---
+
+## 10. V1 and V2 Implementations
+
+Argus preserves two versions of the XDP dataplane.
+
+| Version | Kernel program | Userspace program | Main focus |
+|---|---|---|---|
+| V1 | `src/kern/hyperion_core.c` | `src/user/main.go` | Basic whitelist-based emergency filtering |
+| V2 | `src/kern/hyperion_v2.c` | `src/user/main_v2.go` | Flow-aware classification and token-bucket shedding |
+
+V1 is the earlier minimal implementation.
+
+V2 introduces source identity bindings, hierarchical QoS policies, per-CPU flow accounting, token buckets, and a userspace-derived feedback signal.
+
+The V2 Go program is selected using the `v2` build tag.
+
+---
+
+## 11. Build and Run
+
+### Prerequisites
+
+The project requires:
+
+- Linux with eBPF and XDP support.
+- Go compatible with the version declared in `src/user/go.mod`.
+- Clang and LLVM.
+- The required Linux and BPF development headers.
+- Sufficient privileges to load eBPF programs and attach XDP to the selected interface.
+- An interface suitable for isolated testing.
+
+The selected kernel, driver, and interface determine which XDP attach modes are available.
+
+### Initialize the V2 eBPF object
+
+```bash
+cd src/user
+go generate -tags v2
+```
+
+This runs the `bpf2go` generation command associated with `main_v2.go`.
+
+### Run the V2 scheduler
+
+Replace `<interface>` with a suitable lab interface:
+
+```bash
+sudo env ARGUS_API_TOKEN="replace-with-a-local-secret" \
+    go run -tags v2 . -iface <interface>
+```
+
+The V2 program loads its eBPF objects, attaches the XDP program, initializes token buckets, and starts the Go control plane.
+
+The server expects `server.crt` and `server.key` in its working directory for TLS.
+
+Use locally generated development credentials. Do not use private keys committed to a public repository.
+
+### Run the earlier V1 implementation
+
+```bash
+cd src/user
+go generate
+sudo env ARGUS_API_TOKEN="replace-with-a-local-secret" \
+    go run . -iface <interface>
+```
+
+V1 uses the earlier whitelist-based XDP program.
+
+### CLI helper
+
+The repository also contains:
+
+- `argus_cli.sh`
+- `setup_alias.sh`
+
+These scripts preserve a machine-specific installation path under `/home/nevinshine/code/argus`. They require adjustment before use in another checkout location.
+
+The direct Go commands above avoid that fixed-path dependency.
+
+---
+
+## 12. Testing and Historical Benchmarks
+
+The repository preserves several experimental testing and benchmark artifacts:
+
+| File | Purpose |
+|---|---|
+| `run_flood_benchmark.sh` | Local flood-test helper |
+| `run_torture_test.sh` | Historical stress-test helper |
+| `extreme_benchmarks.md` | Recorded performance and stress-test observations |
+| `sentinel_mock.py` | Supporting mock component |
+
+The historical benchmark notes report local loopback flood experiments and associated CPU and API observations.
+
+These results should be treated as preliminary observations from their recorded test environment. They do not establish physical-NIC throughput, hardware-offload performance, globally enforced bandwidth limits, or production-scale resilience.
+
+A stronger evaluation would require a controlled test setup with documented kernel and driver versions, traffic generation methodology, CPU affinity, XDP attach mode, packet counters, baseline measurements, repeated trials, and raw output.
+
+No universal throughput or latency guarantee is claimed here.
+
+---
+
+## 13. Known Limitations and Security Considerations
+
+Argus is an experimental dataplane and has several important limitations.
+
+### Packet and protocol coverage
+
+- The V2 triage path is IPv4-oriented.
+- ARP is passed before triage-mode processing.
+- Non-IPv4 EtherTypes are dropped during triage, apart from ARP.
+- IPv6 and VLAN-tagged traffic are not implemented as supported policy paths.
+- TCP and UDP ports are extracted when the corresponding transport headers are available.
+
+### Accounting and fairness
+
+- Flow accounting uses a per-CPU LRU hash map.
+- Token buckets use per-CPU state.
+- Traffic processed on different CPUs does not share one global flow counter or token budget.
+- Flow demotion is an effective-tier adjustment for the current packet, not a persistent policy update.
+- The feedback signal measures the observed drop ratio, not actual machine or NIC utilisation.
+
+### Policy and control plane
+
+- Identity binding is based on configured IP, MAC, and ingress-interface values.
+- It is not a cryptographic device-identity mechanism.
+- The Go control plane has development-stage authentication and CORS choices.
+- The current source includes a fallback authentication token that must be removed before deployment.
+- The server depends on local TLS certificate and private-key files.
+
+### Repository credential warning
+
+The repository currently contains committed TLS private-key files, including `server.key` and `src/user/server.key`.
+
+Treat these keys as compromised because they have been present in a public repository. Replace them, remove the private-key files from version control, and rotate the credentials. Removing the files from the latest commit does not erase them from Git history.
+
+### Deployment safety
+
+XDP attachment can affect traffic on the selected interface. Test on an isolated virtual machine, network namespace, or disposable lab interface before using a physical interface.
+
+Argus should not be deployed as a production firewall or emergency network-control system without additional review, testing, and hardening.
+
+---
+
+## 14. Repository Structure
+
+```text
+argus/
+├── README.md
+├── src/
+│   ├── kern/
+│   │   ├── hyperion_core.c
+│   │   └── hyperion_v2.c
+│   └── user/
+│       ├── main.go
+│       ├── main_v2.go
+│       ├── go.mod
+│       └── generated BPF bindings and objects
+├── ui/
+│   └── index.html
+├── argus_cli.sh
+├── setup_alias.sh
+├── run_flood_benchmark.sh
+├── run_torture_test.sh
+├── extreme_benchmarks.md
+└── sentinel_mock.py
+```
+
+The generated BPF bindings and object files are maintained alongside the userspace source.
+
+---
+
+## Research Direction
+
+Argus explores the use of XDP as a programmable packet-triage layer for emergency traffic prioritisation.
+
+Its main contribution is the combination of:
+
+- Map-driven traffic classification.
+- Source identity binding.
+- Per-CPU flow accounting.
+- Token-bucket state.
+- Drop-ratio-driven probabilistic shedding.
+- A userspace policy and telemetry interface.
+
+The project is retained as an experimental network-systems project and a supporting part of a broader systems-security portfolio.
+
+It is not a substitute for production traffic control, network admission control, or hardware-based QoS enforcement.
