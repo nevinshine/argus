@@ -202,6 +202,8 @@ Three maps support hierarchical classification.
 
 It supports explicit priority overrides for individual flows.
 
+The map is present in the V2 kernel program, but the current Go REST API does not expose a dedicated endpoint for configuring exact-flow entries.
+
 **Destination-port policy**
 
 `port_policy_map` assigns a tier based on the destination port.
@@ -210,7 +212,7 @@ It supports explicit priority overrides for individual flows.
 
 `subnet_policy_map` uses an IPv4 LPM trie to select a tier based on the destination subnet.
 
-These policy maps are maintained by the Go control plane.
+The destination-port and destination-subnet policy maps are maintained through the Go control plane.
 
 ---
 
@@ -324,9 +326,11 @@ The result is written to `system_load_map`.
 
 The XDP program uses this value when calculating probabilistic shedding behaviour.
 
-**Important distinction:** this value is derived from the observed drop/pass ratio. It is not a direct measurement of CPU utilisation, NIC queue occupancy, hardware congestion, or physical network load.
+**Important distinction:** this value is derived from the observed drop/pass counters. It is not a direct measurement of CPU utilisation, NIC queue occupancy, hardware congestion, or physical network load.
 
-It should therefore be interpreted as a packet-drop feedback signal rather than a general system-load measurement.
+The counters are incremented at selected explicit accounting points in the XDP program. Early-return paths such as normal-mode traffic, ARP, and the DHCP exception do not all contribute to these counters. The resulting ratio should therefore not be interpreted as a complete measurement of every packet entering the interface.
+
+It should be interpreted as a packet-drop feedback signal derived from the paths currently instrumented by the implementation.
 
 ---
 
@@ -338,7 +342,7 @@ The V2 XDP program follows this simplified sequence:
 2. **Protocol handling:** Pass ARP traffic.
 3. **Triage-mode check:** Pass packets while emergency mode is disabled.
 4. **IPv4 handling:** Process IPv4 traffic during triage. Non-IPv4 EtherTypes are dropped, apart from the earlier ARP exception.
-5. **Transport parsing:** Extract TCP or UDP ports where the headers are available.
+5. **Transport parsing:** Extract TCP or UDP ports when the corresponding fixed-size headers are available.
 6. **DHCP exception:** Pass UDP traffic using DHCP source or destination ports 67 and 68.
 7. **Identity check:** Verify configured source IP, MAC, and ingress-interface bindings.
 8. **QoS classification:** Apply exact-flow, destination-port, and subnet policies.
@@ -353,6 +357,8 @@ The final verdict is either:
 
 The implementation uses the normal XDP execution path. It does not demonstrate SmartNIC, ASIC, or dedicated hardware-offload execution.
 
+The current parser is a limited IPv4-oriented implementation. It does not provide complete transport-layer validation, protocol reassembly, or support for every packet layout.
+
 ---
 
 ## 8. Go Control Plane and API
@@ -361,11 +367,29 @@ The Go controller loads the generated eBPF object and attaches the V2 program to
 
 It also initializes the token buckets, starts the feedback goroutine, and exposes HTTP handlers over TLS.
 
-The server listens on:
+The server is configured with:
+
+```go
+Addr: ":8443"
+```
+
+This binds the server to all available network interfaces on port `8443`, rather than only to loopback.
+
+The URL:
 
 ```text
 https://localhost:8443
 ```
+
+is the local-machine access address. It does not mean the server is restricted to localhost.
+
+For local-only use, change the server address in both `main.go` and `main_v2.go` to:
+
+```go
+Addr: "127.0.0.1:8443"
+```
+
+Otherwise, restrict access using the host firewall or an appropriately configured reverse proxy. Do not expose the current development server directly to an untrusted network.
 
 ### Available API handlers
 
@@ -382,15 +406,25 @@ https://localhost:8443
 
 The policy handlers update the corresponding eBPF maps directly through the Go control plane.
 
+The exact-flow map exists in the kernel implementation, but a corresponding REST configuration handler is not currently implemented.
+
 The telemetry endpoint uses Server-Sent Events to expose periodically sampled packet counters to the dashboard.
 
 ### Authentication and deployment limitations
 
-The current source contains a fallback development token when `ARGUS_API_TOKEN` is not supplied.
+Both V1 and V2 currently read the API token from the `ARGUS_API_TOKEN` environment variable.
 
-The server also uses permissive CORS configuration.
+However, both implementations also contain a hard-coded fallback development token when that environment variable is not supplied.
 
-These are development-stage choices, not production security controls. The fallback token should be removed, authentication should require an explicitly configured secret, and the API should not be exposed to untrusted networks without additional security hardening.
+This fallback is present in public source code and must not be treated as a secure default.
+
+Before deployment, remove the fallback from both `main.go` and `main_v2.go`. The controller should fail during startup when `ARGUS_API_TOKEN` is missing or empty, rather than silently selecting a known token.
+
+The server also uses permissive wildcard CORS configuration. Restrict allowed origins to the specific dashboard origin required by the deployment.
+
+The session cookie is marked `HttpOnly`, `Secure`, and `SameSite=Strict`, but these attributes do not compensate for a predictable API token or an unnecessarily exposed network listener.
+
+The current control plane is a development-stage implementation, not a hardened public API.
 
 ---
 
@@ -407,6 +441,8 @@ It provides a visual interface for observing the scheduler's state and packet st
 The Go server exposes the `/api/stats/stream` endpoint, which sends the passed count, dropped count, and triage-mode state to the dashboard through an SSE stream.
 
 The dashboard is an observability interface for the controller's exported counters. It does not independently verify packet classification or establish that all traffic has been accounted for.
+
+The stream reflects the counters currently maintained by the XDP implementation, including their instrumentation limitations described in the feedback-loop section.
 
 ---
 
@@ -425,6 +461,8 @@ V2 introduces source identity bindings, hierarchical QoS policies, per-CPU flow 
 
 The V2 Go program is selected using the `v2` build tag.
 
+Both implementations currently contain the same development-stage fallback-token design and should be corrected before either is exposed beyond an isolated lab environment.
+
 ---
 
 ## 11. Build and Run
@@ -439,10 +477,13 @@ The project requires:
 - The required Linux and BPF development headers.
 - Sufficient privileges to load eBPF programs and attach XDP to the selected interface.
 - An interface suitable for isolated testing.
+- OpenSSL for generating local development TLS credentials.
 
 The selected kernel, driver, and interface determine which XDP attach modes are available.
 
-### Initialize the V2 eBPF object
+The current `src/user/go.mod` declares Go `1.25.6`.
+
+### Generate the V2 eBPF object
 
 ```bash
 cd src/user
@@ -451,31 +492,77 @@ go generate -tags v2
 
 This runs the `bpf2go` generation command associated with `main_v2.go`.
 
+### Generate local development credentials
+
+The server expects `server.crt` and `server.key` in its working directory.
+
+Generate a local self-signed certificate for development:
+
+```bash
+cd src/user
+
+umask 077
+
+openssl req -x509 -newkey rsa:3072 \
+    -keyout server.key \
+    -out server.crt \
+    -sha256 \
+    -days 30 \
+    -nodes \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+chmod 600 server.key
+```
+
+These files are local development credentials. They are intentionally excluded by `.gitignore` and must not be committed.
+
+A self-signed certificate is suitable for an isolated local test, not a substitute for a properly managed certificate in a deployed service.
+
 ### Run the V2 scheduler
+
+Generate a fresh API token for the local test session:
+
+```bash
+export ARGUS_API_TOKEN="$(openssl rand -hex 32)"
+```
 
 Replace `<interface>` with a suitable lab interface:
 
 ```bash
-sudo env ARGUS_API_TOKEN="replace-with-a-local-secret" \
+sudo env ARGUS_API_TOKEN="$ARGUS_API_TOKEN" \
     go run -tags v2 . -iface <interface>
 ```
 
 The V2 program loads its eBPF objects, attaches the XDP program, initializes token buckets, and starts the Go control plane.
 
-The server expects `server.crt` and `server.key` in its working directory for TLS.
+The command explicitly supplies an API token. The current source still has a fallback token if the environment variable is omitted; that fallback must be removed in the code before the control plane can be considered appropriately hardened.
 
-Use locally generated development credentials. Do not use private keys committed to a public repository.
+The server listens on port `8443`. As currently implemented, it binds to all interfaces. Restrict the listener or firewall access before using it on a network.
 
 ### Run the earlier V1 implementation
 
 ```bash
 cd src/user
 go generate
-sudo env ARGUS_API_TOKEN="replace-with-a-local-secret" \
+```
+
+Generate a fresh API token for the local test session if one has not already been set:
+
+```bash
+export ARGUS_API_TOKEN="$(openssl rand -hex 32)"
+```
+
+Then run:
+
+```bash
+sudo env ARGUS_API_TOKEN="$ARGUS_API_TOKEN" \
     go run . -iface <interface>
 ```
 
 V1 uses the earlier whitelist-based XDP program.
+
+The V1 and V2 programs both expect the TLS certificate and private key in the current working directory.
 
 ### CLI helper
 
@@ -498,10 +585,15 @@ The repository preserves several experimental testing and benchmark artifacts:
 |---|---|
 | `run_flood_benchmark.sh` | Local flood-test helper |
 | `run_torture_test.sh` | Historical stress-test helper |
+| `run_disaster_sim.sh` | Historical disaster-simulation test helper |
 | `extreme_benchmarks.md` | Recorded performance and stress-test observations |
 | `sentinel_mock.py` | Supporting mock component |
 
 The historical benchmark notes report local loopback flood experiments and associated CPU and API observations.
+
+The benchmark document reports a packet-drop rate above 150,000 packets per second in its described loopback test. This is a project-reported local observation, not a physical-NIC throughput measurement or evidence of SmartNIC/ASIC offload.
+
+The notes do not establish a reproducible physical-NIC benchmark with a documented native XDP driver mode, hardware configuration, repeated trials, and independently inspectable raw measurements.
 
 These results should be treated as preliminary observations from their recorded test environment. They do not establish physical-NIC throughput, hardware-offload performance, globally enforced bandwidth limits, or production-scale resilience.
 
@@ -522,6 +614,7 @@ Argus is an experimental dataplane and has several important limitations.
 - Non-IPv4 EtherTypes are dropped during triage, apart from ARP.
 - IPv6 and VLAN-tagged traffic are not implemented as supported policy paths.
 - TCP and UDP ports are extracted when the corresponding transport headers are available.
+- The implementation does not perform full IP or transport-layer protocol validation, fragmentation reassembly, or application-protocol parsing.
 
 ### Accounting and fairness
 
@@ -529,21 +622,47 @@ Argus is an experimental dataplane and has several important limitations.
 - Token buckets use per-CPU state.
 - Traffic processed on different CPUs does not share one global flow counter or token budget.
 - Flow demotion is an effective-tier adjustment for the current packet, not a persistent policy update.
-- The feedback signal measures the observed drop ratio, not actual machine or NIC utilisation.
+- The feedback signal measures the observed drop/pass ratio at selected accounting points, not actual machine or NIC utilisation.
+- Packets that take early-return paths are not all represented in the passed/dropped counters.
 
 ### Policy and control plane
 
 - Identity binding is based on configured IP, MAC, and ingress-interface values.
 - It is not a cryptographic device-identity mechanism.
+- Exact-flow policy storage exists in the kernel dataplane, but the current Go REST API does not provide a corresponding configuration endpoint.
 - The Go control plane has development-stage authentication and CORS choices.
-- The current source includes a fallback authentication token that must be removed before deployment.
+- Both V1 and V2 contain a hard-coded fallback authentication token that must be removed.
+- Request handlers do not consistently validate JSON decoding errors and policy ranges.
+- The current server listens on `:8443`, binding to all available interfaces rather than only to localhost.
 - The server depends on local TLS certificate and private-key files.
 
-### Repository credential warning
+### Repository credential history
 
-The repository currently contains committed TLS private-key files, including `server.key` and `src/user/server.key`.
+The latest repository tree no longer contains the previously committed TLS certificate and private-key files. The removal commit also added ignore rules for these local credential files.
 
-Treat these keys as compromised because they have been present in a public repository. Replace them, remove the private-key files from version control, and rotate the credentials. Removing the files from the latest commit does not erase them from Git history.
+However, removing a file from the latest version of a public repository does not remove its earlier copies from Git history.
+
+Treat the previously committed TLS private keys as compromised:
+
+- Do not reuse the old private keys.
+- Generate new local credentials.
+- Replace any credentials or trust configuration that depended on the old material.
+- Keep generated certificates and private keys out of version control.
+- Consider cleaning the exposed material from Git history after rotating the credentials.
+
+The current `.gitignore` excludes the root and `src/user` TLS certificate and private-key paths. This prevents ordinary future additions from being tracked, but does not by itself erase previously committed objects.
+
+### API authentication requirements
+
+Before using the control plane outside an isolated local test:
+
+- Remove the hard-coded fallback token from both V1 and V2.
+- Require `ARGUS_API_TOKEN` to be explicitly configured.
+- Fail startup when the token is absent.
+- Generate a unique high-entropy token for each deployment.
+- Restrict CORS to the intended dashboard origin.
+- Bind the server to loopback when remote access is not required.
+- If remote access is needed, apply firewall restrictions and an appropriately secured deployment boundary.
 
 ### Deployment safety
 
@@ -557,27 +676,56 @@ Argus should not be deployed as a production firewall or emergency network-contr
 
 ```text
 argus/
+├── .gitignore
 ├── README.md
-├── src/
-│   ├── kern/
-│   │   ├── hyperion_core.c
-│   │   └── hyperion_v2.c
-│   └── user/
-│       ├── main.go
-│       ├── main_v2.go
-│       ├── go.mod
-│       └── generated BPF bindings and objects
-├── ui/
-│   └── index.html
+├── argus-ctrl
 ├── argus_cli.sh
-├── setup_alias.sh
+├── bpf_bpfeb.go
+├── bpf_bpfeb.o
+├── bpf_bpfel.go
+├── bpf_bpfel.o
+├── bpf_v2_bpfeb.go
+├── bpf_v2_bpfeb.o
+├── bpf_v2_bpfel.go
+├── bpf_v2_bpfel.o
+├── extreme_benchmarks.md
+├── go.sum
+├── run_disaster_sim.sh
 ├── run_flood_benchmark.sh
 ├── run_torture_test.sh
-├── extreme_benchmarks.md
-└── sentinel_mock.py
+├── sentinel_mock.py
+├── setup_alias.sh
+│
+├── src/
+│   ├── kern/
+│   │   ├── README.md
+│   │   ├── hyperion_core.c
+│   │   └── hyperion_v2.c
+│   │
+│   └── user/
+│       ├── README.md
+│       ├── argus-ctrl
+│       ├── bpf_bpfeb.go
+│       ├── bpf_bpfeb.o
+│       ├── bpf_bpfel.go
+│       ├── bpf_bpfel.o
+│       ├── bpf_v2_bpfeb.go
+│       ├── bpf_v2_bpfeb.o
+│       ├── bpf_v2_bpfel.go
+│       ├── bpf_v2_bpfel.o
+│       ├── generate_v2.go
+│       ├── go.mod
+│       ├── go.sum
+│       ├── main.go
+│       └── main_v2.go
+│
+└── ui/
+    └── index.html
 ```
 
-The generated BPF bindings and object files are maintained alongside the userspace source.
+The repository currently tracks generated BPF bindings, BPF object files, and compiled controller binaries in addition to the source code. The source of truth for the kernel and userspace implementations remains `src/kern/` and `src/user/`.
+
+The TLS certificate and private-key files are not part of the current repository tree. They are generated locally for development and excluded through `.gitignore`.
 
 ---
 
